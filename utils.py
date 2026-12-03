@@ -2,6 +2,7 @@ import logging
 import time
 import sys
 import os
+import json
 import re
 import shutil
 import subprocess
@@ -542,6 +543,7 @@ CANONICAL_BRIDGES_B64 = {
 
 
 bridge_io_lock = threading.Lock()
+GOOGLE_CLOUD_PROJECT_PROFILE = "/etc/profile.d/google_cloud_project.sh"
 
 def ensure_bridges_directory_intact(log=None, bridge_dir: str = None) -> None:
     """
@@ -907,6 +909,134 @@ def persist_system_ca_environment(log=None) -> dict:
         "exported_files": exported_paths,
         "environment_vars": env_vars
     }
+
+def persist_google_cloud_project_environment(
+    project_id: str,
+    location: str = "global",
+    use_enterprise: str = "True",
+    genai_model: str = "gemini-3.7-flash",
+    log=None
+) -> dict:
+    """
+    Persistently synchronizes Google Cloud project and Vertex AI environment variables across:
+      1. Live process memory (os.environ): GOOGLE_CLOUD_PROJECT, GCLOUD_PROJECT, GOOGLE_CLOUD_LOCATION,
+         GOOGLE_GENAI_USE_ENTERPRISE, GOOGLE_GENAI_MODEL
+      2. User shell profile files (~/.bashrc, ~/.profile)
+      3. System-wide profile directory (/etc/profile.d/google_cloud_project.sh, if writable)
+      4. Antigravity CLI global settings (~/.gemini/antigravity-cli/settings.json)
+
+    Phase 3 separately persists workspace and global Gemini CLI .env files.
+    """
+    dest_log = log or logging.getLogger("google_ai_initialization")
+    if is_dry_run():
+        dest_log.info("🔍 [DRY-RUN] Simulating Google Cloud project shell environment persistence (skipped).")
+        return {"project_id": project_id, "status": "dry-run"}
+
+    env_vars = {
+        "GOOGLE_CLOUD_PROJECT": project_id,
+        "GCLOUD_PROJECT": project_id,
+        "GOOGLE_CLOUD_LOCATION": location,
+        "GOOGLE_GENAI_USE_ENTERPRISE": use_enterprise,
+        "GOOGLE_GENAI_MODEL": genai_model
+    }
+
+    # 1. Update live process environment memory
+    for k, v in env_vars.items():
+        os.environ[k] = str(v)
+
+    import re
+    import shlex
+    confirmed_files = []
+
+    def sync_shell_file(file_path: str, create_parent: bool = False):
+        if not file_path:
+            return
+        parent_dir = os.path.dirname(file_path)
+        if create_parent and not os.path.exists(parent_dir):
+            try:
+                os.makedirs(parent_dir, exist_ok=True)
+            except OSError as err:
+                dest_log.warning(f"Could not create shell profile directory {parent_dir}: {err}")
+                return
+        if not os.path.isdir(parent_dir):
+            return
+        try:
+            content = ""
+            if os.path.exists(file_path):
+                with open(file_path, "r", encoding="utf-8") as f:
+                    content = f.read()
+
+            new_content = content
+            missing_exports = []
+            for key, value in env_vars.items():
+                pattern = rf"^[ \t]*#?[ \t]*(?:export[ \t]+)?{re.escape(key)}[ \t]*=.*$"
+                replacement = f"export {key}={shlex.quote(str(value))}"
+                if re.search(pattern, new_content, re.MULTILINE):
+                    new_content = re.sub(pattern, replacement, new_content, flags=re.MULTILINE)
+                else:
+                    missing_exports.append(replacement)
+
+            if missing_exports:
+                if new_content and not new_content.endswith("\n"):
+                    new_content += "\n"
+                if new_content and not new_content.endswith("\n\n"):
+                    new_content += "\n"
+                new_content += "\n".join(missing_exports) + "\n"
+
+            if new_content != content:
+                with open(file_path, "w", encoding="utf-8") as f:
+                    f.write(new_content)
+                status = "Updated in-place" if content else "Appended & Exported"
+                confirmed_files.append({"file": file_path, "status": status})
+        except Exception as err:
+            dest_log.warning(f"Could not sync shell profile {file_path}: {err}")
+
+    # 2. Sync user shell profiles
+    for prof in [os.path.expanduser("~/.bashrc"), os.path.expanduser("~/.profile")]:
+        sync_shell_file(prof, create_parent=True)
+
+    # 3. System-wide profile.d script if root/writable
+    sys_prof = GOOGLE_CLOUD_PROJECT_PROFILE
+    system_profile_created = not os.path.exists(sys_prof)
+    sync_shell_file(sys_prof)
+    if system_profile_created and os.path.exists(sys_prof):
+        try:
+            os.chmod(sys_prof, 0o644)
+        except OSError as err:
+            dest_log.warning(f"Could not set permissions on system shell profile {sys_prof}: {err}")
+
+    # 4. Antigravity CLI settings (~/.gemini/antigravity-cli/settings.json)
+    try:
+        agy_dir = os.path.expanduser("~/.gemini/antigravity-cli")
+        os.makedirs(agy_dir, exist_ok=True)
+        agy_settings_path = os.path.join(agy_dir, "settings.json")
+        agy_data = {}
+        if os.path.exists(agy_settings_path):
+            try:
+                with open(agy_settings_path, "r", encoding="utf-8") as af:
+                    agy_data = json.load(af)
+            except (OSError, json.JSONDecodeError) as err:
+                dest_log.warning(f"Could not parse Antigravity CLI settings {agy_settings_path}; leaving it unchanged: {err}")
+                agy_data = None
+        if agy_data is None:
+            return {"project_id": project_id, "confirmed_files": confirmed_files}
+        if not isinstance(agy_data, dict):
+            dest_log.warning(f"Antigravity CLI settings {agy_settings_path} must contain a JSON object; leaving it unchanged.")
+            return {"project_id": project_id, "confirmed_files": confirmed_files}
+        gcp_cfg = agy_data.setdefault("gcp", {})
+        if not isinstance(gcp_cfg, dict):
+            dest_log.warning(f"Antigravity CLI settings 'gcp' value in {agy_settings_path} must be an object; leaving it unchanged.")
+            return {"project_id": project_id, "confirmed_files": confirmed_files}
+        gcp_cfg["project"] = project_id
+        gcp_cfg["location"] = location
+        with open(agy_settings_path, "w", encoding="utf-8") as af:
+            json.dump(agy_data, af, indent=2)
+            af.write("\n")
+        confirmed_files.append({"file": agy_settings_path, "status": "Synchronized GCP settings"})
+    except Exception as agy_err:
+        dest_log.warning(f"Could not update Antigravity CLI settings: {agy_err}")
+
+    return {"project_id": project_id, "confirmed_files": confirmed_files}
 
 def probe_target_tls(target: str, timeout: float = 5.0) -> dict:
     """
