@@ -516,6 +516,8 @@ def write_env_file(project_id: str, location: str = "global", use_enterprise: st
 
     from utils import persist_system_ca_environment
     persist_system_ca_environment(log=logger)
+    from utils import persist_google_cloud_project_environment
+    persist_google_cloud_project_environment(project_id, location, use_enterprise, genai_model, log=logger)
     
     new_lines = []
     for line in lines:
@@ -566,8 +568,22 @@ def write_env_file(project_id: str, location: str = "global", use_enterprise: st
                 for k, v in g_dict.items():
                     gf.write(f'{k}="{v}"\n')
             logger.info(f"🌐 [GLOBAL ENV] Synchronized project parameters to global Gemini CLI env: {global_env_path}")
+
         except Exception as g_err:
             logger.warning(f"⚠️  Could not update global .env at ~/.gemini/.env: {g_err}")
+        logger.info("======================================================================")
+        logger.info("☁️  [GOOGLE CLOUD PROJECT ENVIRONMENT PERSISTED]")
+        logger.info("======================================================================")
+        logger.info(f"• Active Project ID    : {project_id}")
+        logger.info(f"• Target Region/Zone   : {location}")
+        logger.info(f"• Enterprise Vertex AI : {use_enterprise}")
+        logger.info(f"• Target Gemini Model  : {genai_model}")
+        logger.info("• Persistently Configured Targets:")
+        logger.info(f"  + Workspace File (.env)        : {env_path}")
+        logger.info("  + Global Environment (~/.gemini): ~/.gemini/.env")
+        logger.info("  + User Shell Profiles          : ~/.bashrc, ~/.profile")
+        logger.info("  + Antigravity Settings         : ~/.gemini/antigravity-cli/settings.json")
+        logger.info("======================================================================")
     except Exception as e:
         logger.error(f"Failed to write .env file: {e}")
 

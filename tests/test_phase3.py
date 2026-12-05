@@ -50,6 +50,25 @@ class TestPhase3(unittest.TestCase):
         success = phase3_provision.align_active_gcloud_account()
         self.assertTrue(success)
 
+    @patch("utils.persist_google_cloud_project_environment")
+    @patch("utils.persist_system_ca_environment")
+    @patch("phase3_provision.is_dry_run", return_value=True)
+    def test_write_env_file_persists_project_environment(self, mock_dry_run, mock_ca, mock_project_environment):
+        """Phase 3 must delegate durable project settings to the shared environment helper."""
+        phase3_provision.write_env_file(
+            "test-project",
+            location="us-central1",
+            use_enterprise="False",
+            genai_model="gemini-test",
+        )
+        mock_project_environment.assert_called_once_with(
+            "test-project",
+            "us-central1",
+            "False",
+            "gemini-test",
+            log=phase3_provision.logger,
+        )
+
     @patch("phase3_provision.align_active_gcloud_account", return_value=True)
     @patch("phase3_provision.set_quota_project", return_value=True)
     @patch("phase3_provision.set_default_project", return_value=True)

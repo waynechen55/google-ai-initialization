@@ -528,6 +528,89 @@ class TestUtils(unittest.TestCase):
                         self.assertTrue(len(bashrc_status) > 0)
                         self.assertEqual(bashrc_status[0]["status"], "Reactivated / Uncommented")
 
+    def test_persist_google_cloud_project_environment_updates_profiles_safely(self):
+        """Project profile persistence is idempotent, preserves settings, and shell-quotes values."""
+        import json
+        import shlex
+        import utils
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = os.path.join(tmpdir, "home")
+            os.makedirs(home)
+            bashrc_path = os.path.join(home, ".bashrc")
+            with open(bashrc_path, "w", encoding="utf-8") as f:
+                f.write(
+                    "# Keep this comment\n"
+                    '# export GOOGLE_CLOUD_PROJECT="old-project"\n'
+                    "export GOOGLE_GENAI_MODEL=old-model\n"
+                )
+            antigravity_dir = os.path.join(home, ".gemini", "antigravity-cli")
+            os.makedirs(antigravity_dir)
+            antigravity_path = os.path.join(antigravity_dir, "settings.json")
+            with open(antigravity_path, "w", encoding="utf-8") as f:
+                json.dump({"other": {"keep": True}, "gcp": {"project": "old"}}, f)
+            system_profile = os.path.join(tmpdir, "etc", "profile.d", "google_cloud_project.sh")
+            os.makedirs(os.path.dirname(system_profile))
+
+            location = 'us-central1"; touch /tmp/unintended #'
+            with patch.dict(os.environ, {"HOME": home, "DRY_RUN_MODE": "0"}):
+                with patch("utils.GOOGLE_CLOUD_PROJECT_PROFILE", system_profile):
+                    result = utils.persist_google_cloud_project_environment(
+                        "test-project",
+                        location=location,
+                        genai_model="gemini-test",
+                    )
+
+            with open(bashrc_path, encoding="utf-8") as f:
+                bashrc = f.read()
+            self.assertIn(f"export GOOGLE_CLOUD_PROJECT={shlex.quote('test-project')}", bashrc)
+            self.assertIn(f"export GOOGLE_CLOUD_LOCATION={shlex.quote(location)}", bashrc)
+            self.assertIn("# Keep this comment", bashrc)
+            self.assertEqual(bashrc.count("GOOGLE_CLOUD_PROJECT="), 1)
+            with open(os.path.join(home, ".profile"), encoding="utf-8") as f:
+                profile = f.read()
+            self.assertIn(f"export GCLOUD_PROJECT={shlex.quote('test-project')}", profile)
+            with open(system_profile, encoding="utf-8") as f:
+                self.assertIn(f"export GOOGLE_CLOUD_PROJECT={shlex.quote('test-project')}", f.read())
+            with open(antigravity_path, encoding="utf-8") as f:
+                settings = json.load(f)
+            self.assertEqual(settings["other"], {"keep": True})
+            self.assertEqual(settings["gcp"]["project"], "test-project")
+            self.assertEqual(settings["gcp"]["location"], location)
+            self.assertTrue(result["confirmed_files"])
+
+    def test_persist_google_cloud_project_environment_preserves_invalid_settings(self):
+        """Invalid Antigravity JSON must not be overwritten during project synchronization."""
+        import utils
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = os.path.join(tmpdir, "home")
+            settings_dir = os.path.join(home, ".gemini", "antigravity-cli")
+            os.makedirs(settings_dir)
+            settings_path = os.path.join(settings_dir, "settings.json")
+            with open(settings_path, "w", encoding="utf-8") as f:
+                f.write("{ invalid json")
+            with patch.dict(os.environ, {"HOME": home, "DRY_RUN_MODE": "0"}):
+                with patch("utils.GOOGLE_CLOUD_PROJECT_PROFILE", os.path.join(tmpdir, "etc", "profile.d", "project.sh")):
+                    utils.persist_google_cloud_project_environment("test-project")
+            with open(settings_path, encoding="utf-8") as f:
+                self.assertEqual(f.read(), "{ invalid json")
+
+    def test_persist_google_cloud_project_environment_dry_run_is_non_mutating(self):
+        """Dry-run must not mutate process variables, profiles, or Antigravity settings."""
+        import utils
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            home = os.path.join(tmpdir, "home")
+            os.makedirs(home)
+            with patch.dict(os.environ, {"HOME": home, "DRY_RUN_MODE": "1"}, clear=False):
+                os.environ.pop("GOOGLE_CLOUD_PROJECT", None)
+                result = utils.persist_google_cloud_project_environment("test-project")
+                self.assertEqual(result["status"], "dry-run")
+                self.assertNotIn("GOOGLE_CLOUD_PROJECT", os.environ)
+            self.assertFalse(os.path.exists(os.path.join(home, ".bashrc")))
+            self.assertFalse(os.path.exists(os.path.join(home, ".gemini")))
+
     def test_make_config_portable_includes_equivalent_project_directories(self):
         """make_config_portable must include both google-ai-initialization and google-ai-initialization-repo in bash search path."""
         import utils
